@@ -4,6 +4,7 @@
 
 * Reading short numbers is several times faster.
 * Writing numbers is several times faster.
+* Reading strings is several times faster.
 
 ## [0.5.0] - 2026-12-04
 

@@ -264,7 +264,10 @@ just after the last piece.
 
 An unpaired surrogate escape is an error rather than a replacement character, so text that cannot
 be represented is never silently altered.
+
+Inlined into `string`'s loop so that the step it returns is never allocated.
 -/
+@[inline]
 def stringStep (p : s.Pos) : StringStep s :=
   match step? p with
   | none => .fail ⟨byteOffset p, .unexpectedEnd⟩
