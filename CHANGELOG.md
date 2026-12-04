@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+* Reading short numbers is several times faster.
+
 ## [0.5.0] - 2026-12-04
 
 * Breaking: deriving a codec now refuses a type whose fields would share a JSON name, such as `x` and `x?`, rather than writing an object with a repeated name.

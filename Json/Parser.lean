@@ -401,7 +401,8 @@ Reading `d₀d₁…dₙ` as `((d₀ * 10 + d₁) * 10 + …)` multiplies an eve
 which costs a time quadratic in the digits and is why a limit on them was ever needed. Halving
 instead keeps the two sides of each multiplication the same length, which is what
 arbitrary-precision multiplication is fast at. The loop above is the one the proofs are stated
-against, and the two are proved equal, so what runs is the halving one.
+against, and the two are proved equal, so what runs is the loop for a short run and halving for
+the rest of a long one.
 -/
 
 /-- A run of digits, as the number it denotes and how many there are. -/
@@ -502,9 +503,31 @@ def digitList (start p : s.Pos) (acc : List Nat)
 termination_by p.remainingBytes
 decreasing_by exact step?_lt hc
 
+/--
+How many digits are read one at a time before the rest go to the halving reader. Below this the
+list the halving reader builds costs far more than the multiplications it saves, and seventeen
+after the leading digit keeps the value below `2 ^ 63`, where it is a scalar.
+-/
+def shortDigits : Nat := 17
+
+/-- The loop for at most `budget` digits, handing any that remain to the halving reader. -/
+def digitsFrom (start p : s.Pos) (value count : Nat)
+    (h : p.remainingBytes ≤ start.remainingBytes) : Nat → Consumed (Nat × Nat) start
+  | 0 =>
+    let r := digitList start p [] h
+    ⟨digitJoin (value, count) (fromDigits r.value.reverse), r.pos, r.notLonger⟩
+  | budget + 1 =>
+    match hc : step? p with
+    | some (c, q) =>
+      if Spec.isDigit c then
+        digitsFrom start q (value * 10 + Spec.digitVal c) (count + 1)
+          (by have := step?_lt hc; omega) budget
+      else
+        ⟨(value, count), p, h⟩
+    | none => ⟨(value, count), p, h⟩
+
 def digitsFast (start : s.Pos) (value count : Nat) : Consumed (Nat × Nat) start :=
-  match digitList start start [] (Nat.le_refl _) with
-  | ⟨ds, pos, h⟩ => ⟨digitJoin (value, count) (fromDigits ds.reverse), pos, h⟩
+  digitsFrom start start value count (Nat.le_refl _) shortDigits
 
 /--
 One turn of the digit loop reads one digit and carries on from the next position. `digits.go`
@@ -601,23 +624,60 @@ private theorem digits_go_eq (start : s.Pos) (v c : Nat) :
     exact absurd hcq (by simp)
 
 /--
+The budgeted reader agrees with the loop wherever it starts and whatever its budget, so the point
+at which it hands over to the halving reader is a matter of speed alone. Stating it at every
+position and accumulator is what lets the induction on the budget go through.
+
+`digitsFrom start p v n h budget` reads up to `budget` digits from `p` one at a time into the
+value `v` and count `n`, then reads any that remain by halving; `digits.go start p v n h` reads
+them all one at a time. Equality is of the whole `Consumed` record. With no budget left this is
+`digits_go_eq` at the empty accumulator, where `digitJoin (v, n) (fromDigits [])` collapses to
+`(v, n)`; otherwise `digits_go_step` and `digits_go_stop` match the loop's own step.
+-/
+private theorem digitsFrom_eq (start : s.Pos) : ∀ (budget : Nat) (p : s.Pos) (v n : Nat)
+    (h : p.remainingBytes ≤ start.remainingBytes),
+    digitsFrom start p v n h budget = digits.go start p v n h
+  | 0, p, v, n, h => by
+    have hgo := digits_go_eq start v n p [] h
+    rw [show digitJoin (v, n) (fromDigits ([] : List Nat).reverse) = (v, n) from by
+      simp [digitJoin, fromDigits]] at hgo
+    rw [digitsFrom, hgo]
+  | budget + 1, p, v, n, h => by
+    rw [digitsFrom]
+    split
+    · next c q hc =>
+      split
+      · next hd =>
+        rw [digitsFrom_eq start budget, digits_go_step hc hd v n h]
+      · next hd =>
+        refine (digits_go_stop v n h ?_).symm
+        intro c₂ q₂ hcq
+        rw [hc] at hcq
+        injection hcq with hcq'
+        injection hcq' with hcc _
+        rw [← hcc]
+        simpa using hd
+    · next hc =>
+      refine (digits_go_stop v n h ?_).symm
+      intro c₂ q₂ hcq
+      rw [hc] at hcq
+      exact absurd hcq (by simp)
+
+/--
 The two digit readers agree from a fresh start, which is the instance that matters: it is what
 lets the fast one replace the one every proof about numbers is written against. `digitsFast` is
-where reading a long number stopped costing time quadratic in its digits.
+where reading a long number stopped costing time quadratic in its digits, without a short one
+paying for the list that avoids it.
 
-`digitsFast start value count` collects the digits into a list and reads them by repeated halving;
-`digits start value count` folds them one at a time. Equality is of the whole `Consumed` record,
-so the value, the digit count and the stopping position all agree, and the two are interchangeable
-wherever either appears. It is `digits_go_eq` at the empty accumulator, where
-`digitJoin (value, count) (fromDigits [])` collapses to `(value, count)`.
+`digitsFast start value count` reads up to `shortDigits` digits one at a time and the rest by
+repeated halving; `digits start value count` folds them all one at a time. Equality is of the
+whole `Consumed` record, so the value, the digit count and the stopping position all agree, and
+the two are interchangeable wherever either appears. It is `digitsFrom_eq` at the start.
 -/
 theorem digitsFast_eq (start : s.Pos) (value count : Nat) :
     digitsFast start value count = digits start value count := by
-  have hgo := digits_go_eq start value count start [] (Nat.le_refl _)
-  rw [show digitJoin (value, count) (fromDigits ([] : List Nat).reverse) = (value, count) from by
-    simp [digitJoin, fromDigits]] at hgo
   rw [digits, digitsFast]
-  exact hgo.symm
+  exact digitsFrom_eq start shortDigits start value count _
 
 /--
 The compiler is told to run the fast reader in place of the one the library is stated in terms of.
