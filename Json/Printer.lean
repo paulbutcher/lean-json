@@ -45,7 +45,8 @@ Dividing a number by ten to take off its last digit costs a pass over the whole 
 writing one out a digit at a time is quadratic in its digits. Splitting it in half instead, by
 dividing by a power of ten near the middle, keeps both sides of each division the same size,
 which is what arbitrary-precision division is fast at. The loop above is the one the grammar
-theorems are stated against, and the two are proved equal, so what runs is the halving one.
+theorems are stated against, and the two are proved equal, so what runs is the loop for a short
+number and halving for a long one.
 -/
 
 /-- The last `w` decimal digits of `n`, most significant first, leading zeros included. -/
@@ -319,8 +320,15 @@ leading digits outright.
 private theorem widthBound_spec (n : Nat) : n < 10 ^ widthBound n :=
   (widthBound_go_spec n 1 10 (by omega) (Nat.pow_one 10).symm (by omega)).1
 
+/--
+Below this every division the loop makes is on a scalar, so taking digits off one at a time costs
+less than finding a width, halving and stripping.
+-/
+def shortNumber : Nat := 1000000000000000000
+
 def digitCharsFast (n : Nat) : List Char :=
-  if n = 0 then ['0'] else (renderExact n (widthBound n) []).dropWhile (· == '0')
+  if n < shortNumber then digitCharsTo n []
+  else (renderExact n (widthBound n) []).dropWhile (· == '0')
 
 /--
 The compiler writes digits by halving rather than one at a time. Every claim tying the printer to
@@ -329,20 +337,42 @@ program, and it is why writing a thousand-digit number does not cost time quadra
 
 `@digitChars = @digitCharsFast` is an equation between the functions, over every natural number,
 which is what `@[csimp]` requires before it will substitute one for the other in compiled code.
-`digitCharsFast` answers `['0']` at zero, and otherwise renders at `widthBound n` and strips the
-leading zeros, which `renderExact_eq`, `widthBound_spec` and `dropWhile_padDigits` together
-identify with `digitChars n`.
+Below `shortNumber`, `digitCharsFast` runs the loop `digitChars` is defined by. Above it, where
+`n` is not zero, it renders at `widthBound n` and strips the leading zeros, which
+`renderExact_eq`, `widthBound_spec` and `dropWhile_padDigits` together identify with
+`digitChars n`.
 -/
 @[csimp] theorem digitChars_eq_digitCharsFast : @digitChars = @digitCharsFast := by
   funext n
   rw [digitCharsFast]
   split
-  · next h => rw [h, digitChars, digitCharsTo, ite_eq_left (by omega)]; rfl
-  · next h => rw [renderExact_eq, List.append_nil, dropWhile_padDigits _ n h (widthBound_spec n)]
+  · rfl
+  · next h =>
+    rw [renderExact_eq, List.append_nil,
+      dropWhile_padDigits _ n (by simp [shortNumber] at h; omega) (widthBound_spec n)]
 
 def digitString (n : Nat) : String := String.ofList (digitChars n)
 
 def zeros (n : Nat) : String := String.ofList (List.replicate n '0')
+
+def zerosFast (n : Nat) : String := "".pushn '0' n
+
+/--
+The padding is written without building a list of characters first. The grammar theorems unfold
+`zeros` to a list of `'0'`, and what runs is `zerosFast`; this makes them one program.
+
+`@zeros = @zerosFast` equates the functions over every width, which is what `@[csimp]` requires.
+The induction is on the width: each side gains one `'0'` at the end, `List.replicate_succ'`
+putting it there on the left and `Nat.repeat` on the right.
+-/
+@[csimp] theorem zeros_eq_zerosFast : @zeros = @zerosFast := by
+  funext n
+  rw [zerosFast, String.pushn_eq_repeat_push]
+  induction n with
+  | zero => simp [zeros, Nat.repeat]
+  | succ n ih =>
+    rw [zeros, List.replicate_succ', String.ofList_append, ← zeros, ih]
+    simp [Nat.repeat, String.push_eq_append]
 
 def spaces (n : Nat) : String := String.ofList (List.replicate n ' ')
 
@@ -364,14 +394,15 @@ def number (n : Number) : String :=
     let sign := if n.mantissa < 0 then "-" else ""
     let ds := digitChars n.mantissa.natAbs
     let mantissa := String.ofList ds
-    let exponentForm :=
+    -- A function, because the compiler would otherwise build it for every number, used or not.
+    let exponentForm (_ : Unit) :=
       if n.exponent < 0 then mantissa ++ "e-" ++ digitString (-n.exponent).toNat
       else mantissa ++ "e" ++ digitString n.exponent.toNat
     if n.exponent = 0 then
       sign ++ mantissa
     else if 0 < n.exponent then
       if n.exponent ≤ (plainZeroLimit : Int) then sign ++ mantissa ++ zeros n.exponent.toNat
-      else sign ++ exponentForm
+      else sign ++ exponentForm ()
     else
       let k := (-n.exponent).toNat
       if k < ds.length then
@@ -380,7 +411,7 @@ def number (n : Number) : String :=
       else if k - ds.length ≤ plainZeroLimit then
         sign ++ "0." ++ zeros (k - ds.length) ++ mantissa
       else
-        sign ++ exponentForm
+        sign ++ exponentForm ()
 
 /-! ## Strings -/
 
