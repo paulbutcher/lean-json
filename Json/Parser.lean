@@ -800,8 +800,8 @@ one for the other in compiled code. It follows from `digitsFast_eq` by `funext`.
   funext s start value count
   exact (digitsFast_eq start value count).symm
 
--- The number scanners down to `number` are inlined into `value`, so that the results they hand
--- each other are never allocated.
+-- The number scanners are inlined into their caller, so that the results they hand each other
+-- are not allocated.
 
 /-- `int = zero / ( digit1-9 *DIGIT )`. A leading zero stands alone, so `01` is two tokens. -/
 @[inline]
@@ -903,6 +903,467 @@ def number (cfg : Config) (p : s.Pos) : Except Error (Scanned Number p) :=
     | .ok r => .ok ⟨r.value, r.pos, by have := r.consumed; have := step?_lt hc; omega⟩
   | some _ => unsignedNumber cfg p false
   | none => .error ⟨byteOffset p, .unexpectedEnd⟩
+
+/-! ### A reader for the common case
+
+A number with no exponent is read in one loop that builds nothing but its result, falling back
+on `numberSlow` for anything else. The scanners above stay the definition; even inlined, the
+records they hand each other are allocated in compiled code.
+-/
+
+/--
+`number` under another name, for the fast reader to fall back on: in compiled code `number` is
+the fast reader, so falling back on it would never return.
+-/
+def numberSlow (cfg : Config) (p : s.Pos) : Except Error (Scanned Number p) :=
+  match hc : step? p with
+  | some ('-', q) =>
+    match unsignedNumber cfg q true with
+    | .error e => .error e
+    | .ok r => .ok ⟨r.value, r.pos, by have := r.consumed; have := step?_lt hc; omega⟩
+  | some _ => unsignedNumber cfg p false
+  | none => .error ⟨byteOffset p, .unexpectedEnd⟩
+
+/-- The fraction's digits, then the end of the number; `v` holds every digit read so far. -/
+def fracLoop (cfg : Config) (start p : s.Pos) (neg : Bool) (v n f : Nat)
+    (h : p.remainingBytes < start.remainingBytes) : Except Error (Scanned Number start) :=
+  match hc : step? p with
+  | some (c, q) =>
+    if Spec.isDigit c then
+      fracLoop cfg start q neg (v * 10 + Spec.digitVal c) n (f + 1) (by have := step?_lt hc; omega)
+    else if c == 'e' || c == 'E' || tooManyDigits cfg (n + f) then numberSlow cfg start
+    else .ok ⟨Number.normalize (if neg then -(v : Int) else v) (-(f : Int)), p, h⟩
+  | none =>
+    if tooManyDigits cfg (n + f) then numberSlow cfg start
+    else .ok ⟨Number.normalize (if neg then -(v : Int) else v) (-(f : Int)), p, h⟩
+termination_by p.remainingBytes
+decreasing_by exact step?_lt hc
+
+/-- The integer's digits after the first, then a fraction or the end of the number. -/
+def intLoop (cfg : Config) (start p : s.Pos) (neg : Bool) (v n : Nat)
+    (h : p.remainingBytes < start.remainingBytes) : Except Error (Scanned Number start) :=
+  match hc : step? p with
+  | some (c, q) =>
+    if Spec.isDigit c then
+      intLoop cfg start q neg (v * 10 + Spec.digitVal c) (n + 1) (by have := step?_lt hc; omega)
+    else if c == '.' then
+      match hd : step? q with
+      | some (d, r) =>
+        if Spec.isDigit d then
+          fracLoop cfg start r neg (v * 10 + Spec.digitVal d) n 1
+            (by have := step?_lt hc; have := step?_lt hd; omega)
+        else numberSlow cfg start
+      | none => numberSlow cfg start
+    else if c == 'e' || c == 'E' || tooManyDigits cfg n then numberSlow cfg start
+    else .ok ⟨Number.normalize (if neg then -(v : Int) else v) 0, p, h⟩
+  | none =>
+    if tooManyDigits cfg n then numberSlow cfg start
+    else .ok ⟨Number.normalize (if neg then -(v : Int) else v) 0, p, h⟩
+termination_by p.remainingBytes
+decreasing_by all_goals (first | exact step?_lt hc | (have := step?_lt hc; omega))
+
+/--
+`number` for a number that starts with a non-zero digit, after an optional minus, which is
+where `intLoop` can start; anything else goes to `numberSlow` before a character is read.
+-/
+def numberFast (cfg : Config) (p : s.Pos) : Except Error (Scanned Number p) :=
+  match hc : step? p with
+  | some ('-', q) =>
+    match hd : step? q with
+    | some (d, r) =>
+      if Spec.isDigit d && d != '0' then
+        intLoop cfg p r true (Spec.digitVal d) 1
+          (by have := step?_lt hc; have := step?_lt hd; omega)
+      else numberSlow cfg p
+    | none => numberSlow cfg p
+  | some (d, r) =>
+    if Spec.isDigit d && d != '0' then intLoop cfg p r false (Spec.digitVal d) 1 (step?_lt hc)
+    else numberSlow cfg p
+  | none => numberSlow cfg p
+
+/-- What `unsignedNumber` does once its fraction is read, measured from `start`. -/
+def afterFrac (cfg : Config) (start errAt : s.Pos) (neg : Bool) (iv fv : Nat × Nat)
+    (fp : s.Pos) (hfp : fp.remainingBytes < start.remainingBytes) :
+    Except Error (Scanned Number start) :=
+  match expPart fp with
+  | .error e => .error e
+  | .ok x =>
+    if tooManyDigits cfg (iv.2 + fv.2) || tooManyDigits cfg x.value.2 then
+      .error ⟨byteOffset errAt, .tooManyDigits⟩
+    else
+      let magnitude : Nat := iv.1 * 10 ^ fv.2 + fv.1
+      let mantissa : Int := if neg then -(magnitude : Int) else (magnitude : Int)
+      .ok ⟨Number.normalize mantissa (x.value.1 - (fv.2 : Int)), x.pos, by
+        have := x.notLonger; omega⟩
+
+/-- What `unsignedNumber` does once its integer part is read, measured from `start`. -/
+def afterInt (cfg : Config) (start errAt : s.Pos) (neg : Bool) (iv : Nat × Nat) (ip : s.Pos)
+    (hip : ip.remainingBytes < start.remainingBytes) : Except Error (Scanned Number start) :=
+  match fracPart ip with
+  | .error e => .error e
+  | .ok f => afterFrac cfg start errAt neg iv f.value f.pos (by have := f.notLonger; omega)
+
+/--
+The fallback is `number` itself. The fast reader's results are compared against `numberSlow`,
+so this is what makes those comparisons claims about `number`.
+
+`@numberSlow = @number` equates the two as functions of the text, the configuration and the
+position. The two bodies are the same term, so it holds by `rfl`.
+-/
+private theorem numberSlow_eq_number : @numberSlow = @number := rfl
+
+/--
+No configuration refuses a number for having no digits. The fast reader's results are compared
+with what `unsignedNumber` builds when the fraction or the exponent is absent, where the count
+it checks is zero.
+
+`tooManyDigits cfg 0 = false` holds for every `cfg`: with a limit set the test is `limit < 0`,
+which no natural number passes, and with none it answers `false` outright.
+-/
+private theorem tooManyDigits_zero (cfg : Config) : tooManyDigits cfg 0 = false := by
+  unfold tooManyDigits; split <;> simp
+
+/--
+An exponent is absent when the next character is not `e` or `E`. This is the case the fast
+reader handles itself, so `unsignedNumber`'s behaviour there has to be read off.
+
+`hc` says the text at `p` starts with `c`, and `he` that `c` is neither `e` nor `E`. The
+conclusion is that `expPart p` succeeds with exponent zero and no digits, consuming nothing.
+-/
+private theorem expPart_plain {p q : s.Pos} {c : Char} (hc : step? p = some (c, q))
+    (he : (c == 'e' || c == 'E') = false) : expPart p = .ok ⟨(0, 0), p, Nat.le_refl _⟩ := by
+  rw [expPart]; split
+  · next e q' he' => rw [hc] at he'; cases he'; simp [he]
+  · next hn => simp [hc] at hn
+
+/--
+An exponent is absent at the end of the text. The fast reader finishes a number there itself, so
+this is what `unsignedNumber` does in its place.
+
+`hc` says nothing is left at `p`. The conclusion is that `expPart p` succeeds with exponent zero
+and no digits, consuming nothing.
+-/
+private theorem expPart_none {p : s.Pos} (hc : step? p = none) :
+    expPart p = .ok ⟨(0, 0), p, Nat.le_refl _⟩ := by
+  rw [expPart]; split
+  · next e q' he' => rw [hc] at he'; cases he'
+  · rfl
+
+/--
+A fraction is absent when the next character is not a decimal point. The fast reader ends an
+integer there itself, so this is what `unsignedNumber` does in its place.
+
+`hc` says the text at `p` starts with `c`, and `hne` that `c` is not `.`. The conclusion is that
+`fracPart p` succeeds with value zero and no digits, consuming nothing.
+-/
+private theorem fracPart_plain {p q : s.Pos} {c : Char} (hc : step? p = some (c, q))
+    (hne : c ≠ '.') : fracPart p = .ok ⟨(0, 0), p, Nat.le_refl _⟩ := by
+  rw [fracPart]; split
+  · next q' hc' => rw [hc] at hc'; cases hc'; exact absurd rfl hne
+  · rfl
+
+/--
+A fraction is absent at the end of the text, where the fast reader ends an integer itself.
+
+`hc` says nothing is left at `p`. The conclusion is that `fracPart p` succeeds with value zero
+and no digits, consuming nothing.
+-/
+private theorem fracPart_none {p : s.Pos} (hc : step? p = none) :
+    fracPart p = .ok ⟨(0, 0), p, Nat.le_refl _⟩ := by
+  rw [fracPart]; split
+  · next q' hc' => rw [hc] at hc'; cases hc'
+  · rfl
+
+/--
+A decimal point followed by a digit starts a fraction whose digits `digits` reads. The fast
+reader hands that case to `fracLoop`, whose result is compared against this one.
+
+`hc` says the text at `p` starts with `.`, `hd` that the next character `d` is followed by `r`,
+and `hdig` that `d` is a digit. The conclusion says `fracPart p` succeeds, with the value and
+position `digits` reaches from `r` having read `d`. It is stated through `Except.map` so that
+it says nothing about proofs, which would otherwise have to agree too.
+-/
+private theorem fracPart_digit {p q r : s.Pos} {d : Char} (hc : step? p = some ('.', q))
+    (hd : step? q = some (d, r)) (hdig : Spec.isDigit d = true) :
+    (fracPart p).map (fun f => (f.value, f.pos)) =
+      .ok ((digits r (Spec.digitVal d) 1).value, (digits r (Spec.digitVal d) 1).pos) := by
+  rw [fracPart]
+  split
+  · next q' hc' =>
+    rw [hc] at hc'; cases hc'
+    split
+    · next d' r' hd' => rw [hd] at hd'; cases hd'; simp [hdig, Except.map]
+    · next hn => rw [hd] at hn; cases hn
+  · next hn => exact absurd hc (hn q)
+
+/--
+`afterFrac` depends only on the fraction's value and position, not on how its bound was proved.
+The proofs rewrite those two from one scan's result to another's, which this makes possible.
+
+`hv` and `hp` say the values `fv`, `fv'` and the positions `fp`, `fp'` are equal; `hfp` and
+`hfp'` are each position's bound. The conclusion equates the two calls.
+-/
+private theorem afterFrac_congr {cfg : Config} {start errAt : s.Pos} {neg : Bool}
+    {iv fv fv' : Nat × Nat} {fp fp' : s.Pos} (hfp : fp.remainingBytes < start.remainingBytes)
+    (hfp' : fp'.remainingBytes < start.remainingBytes) (hv : fv = fv') (hp : fp = fp') :
+    afterFrac cfg start errAt neg iv fv fp hfp = afterFrac cfg start errAt neg iv fv' fp' hfp' := by
+  subst hv hp; rfl
+
+/--
+`afterInt` depends only on the integer part's value and position, not on how its bound was
+proved, for the same reason as `afterFrac_congr`.
+
+`hv` and `hp` say the values `iv`, `iv'` and the positions `ip`, `ip'` are equal; `hip` and
+`hip'` are each position's bound. The conclusion equates the two calls.
+-/
+private theorem afterInt_congr {cfg : Config} {start errAt : s.Pos} {neg : Bool}
+    {iv iv' : Nat × Nat} {ip ip' : s.Pos} (hip : ip.remainingBytes < start.remainingBytes)
+    (hip' : ip'.remainingBytes < start.remainingBytes) (hv : iv = iv') (hp : ip = ip') :
+    afterInt cfg start errAt neg iv ip hip = afterInt cfg start errAt neg iv' ip' hip' := by
+  subst hv hp; rfl
+
+/--
+Reading a fraction in one loop gives what `number` gives. This is the fraction half of what lets
+the compiler run `numberFast` in place of `number`.
+
+The loop is at `p`, having read the integer part `iv` and `f` fraction digits, with `v` holding
+every digit so far, as `hv` relates. `hslow` says `number`, read from `start`, gives what the
+rest of `unsignedNumber` gives once `digits` has read the fraction from `p` on, `s1` being where
+it started; `errAt` is where `number` reports too many digits. The conclusion is that the loop
+gives the same. Each step keeps `hslow` true by `digits_go_step`; where the loop stops it builds
+what `unsignedNumber` builds with no exponent, and everywhere else it calls `number` itself.
+-/
+private theorem fracLoop_eq (cfg : Config) (start errAt : s.Pos) (neg : Bool) (iv : Nat × Nat)
+    {s1 : s.Pos} (hs1 : s1.remainingBytes < start.remainingBytes) :
+    ∀ (p : s.Pos) (v f fv : Nat) (h : p.remainingBytes < start.remainingBytes)
+      (h1 : p.remainingBytes ≤ s1.remainingBytes),
+      v = iv.1 * 10 ^ f + fv →
+      numberSlow cfg start = afterFrac cfg start errAt neg iv (digits.go s1 p fv f h1).value
+        (digits.go s1 p fv f h1).pos (by have := (digits.go s1 p fv f h1).notLonger; omega) →
+      fracLoop cfg start p neg v iv.2 f h = numberSlow cfg start := by
+  intro p v f fv h h1 hv hslow
+  fun_induction fracLoop cfg start p neg v iv.2 f h generalizing fv with
+  | case1 p v f h c q hc hd ih =>
+    have h1' : q.remainingBytes ≤ s1.remainingBytes := by have := step?_lt hc; omega
+    refine ih (fv * 10 + Spec.digitVal c) h1' ?_ ?_
+    · subst hv; simp only [Nat.pow_succ, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
+    · rw [hslow]
+      have hstep := digits_go_step hc hd fv f h1 h1'
+      exact afterFrac_congr _ _ (by rw [hstep]) (by rw [hstep])
+  | case2 => rfl
+  | case3 p v f h c q hc hd he =>
+    have hstop : ∀ c' q', step? p = some (c', q') → Spec.isDigit c' = false := by
+      intro c' q' hc'; rw [hc] at hc'; cases hc'; simpa using hd
+    have hgo := digits_go_stop fv f h1 hstop
+    rw [hslow, afterFrac_congr _ h (by rw [hgo]) (by rw [hgo]), afterFrac,
+      expPart_plain hc (by simp only [Bool.or_eq_true, not_or] at he; simp [he.1])]
+    simp only [Bool.or_eq_true, not_or] at he
+    simp [he.2, tooManyDigits_zero, hv]
+  | case4 => rfl
+  | case5 p v f h hc he =>
+    have hstop : ∀ c' q', step? p = some (c', q') → Spec.isDigit c' = false := by
+      intro c' q' hc'; rw [hc] at hc'; cases hc'
+    have hgo := digits_go_stop fv f h1 hstop
+    rw [hslow, afterFrac_congr _ h (by rw [hgo]) (by rw [hgo]), afterFrac, expPart_none hc]
+    simp [he, tooManyDigits_zero, hv]
+
+/--
+Reading an integer in one loop gives what `number` gives. This is the integer half of what lets
+the compiler run `numberFast` in place of `number`.
+
+The loop is at `p`, having read `n` digits whose value is `v`. `hslow` says `number`, read from
+`start`, gives what the rest of `unsignedNumber` gives once `digits` has read the integer from
+`p` on, `s0` being where it started; `errAt` is where `number` reports too many digits. The
+conclusion is that the loop gives the same. A decimal point and a digit hand over to
+`fracLoop`, whose premise `fracPart_digit` supplies; the other cases follow `fracLoop_eq`.
+-/
+private theorem intLoop_eq (cfg : Config) (start errAt : s.Pos) (neg : Bool)
+    {s0 : s.Pos} (hs0 : s0.remainingBytes < start.remainingBytes) :
+    ∀ (p : s.Pos) (v n : Nat) (h : p.remainingBytes < start.remainingBytes)
+      (h0 : p.remainingBytes ≤ s0.remainingBytes),
+      numberSlow cfg start = afterInt cfg start errAt neg (digits.go s0 p v n h0).value
+        (digits.go s0 p v n h0).pos (by have := (digits.go s0 p v n h0).notLonger; omega) →
+      intLoop cfg start p neg v n h = numberSlow cfg start := by
+  intro p v n h h0 hslow
+  fun_induction intLoop cfg start p neg v n h with
+  | case1 p v n h c q hc hd ih =>
+    have h0' : q.remainingBytes ≤ s0.remainingBytes := by have := step?_lt hc; omega
+    refine ih h0' ?_
+    rw [hslow]
+    have hstep := digits_go_step hc hd v n h0 h0'
+    exact afterInt_congr _ _ (by rw [hstep]) (by rw [hstep])
+  | case2 p v n h c q hc hd hdot d r hr hdd =>
+    have hstop : ∀ c' q', step? p = some (c', q') → Spec.isDigit c' = false := by
+      intro c' q' hc'; rw [hc] at hc'; cases hc'; simpa using hd
+    have hgo := digits_go_stop v n h0 hstop
+    have hc' : c = '.' := by simpa using hdot
+    subst hc'
+    have hfr := fracPart_digit hc hr hdd
+    have hr0 : r.remainingBytes ≤ r.remainingBytes := Nat.le_refl _
+    have hrs : r.remainingBytes < start.remainingBytes := by
+      have := step?_lt hc; have := step?_lt hr; omega
+    refine fracLoop_eq cfg start errAt neg (v, n) hrs r _ 1 (Spec.digitVal d) _ hr0 (by simp) ?_
+    rw [hslow, afterInt_congr _ h (by rw [hgo]) (by rw [hgo]), afterInt]
+    split
+    · next e he => rw [he] at hfr; cases hfr
+    · next f hf =>
+      rw [hf] at hfr
+      simp only [Except.map, Except.ok.injEq, Prod.mk.injEq] at hfr
+      exact afterFrac_congr _ _ hfr.1 hfr.2
+  | case3 => rfl
+  | case4 => rfl
+  | case5 => rfl
+  | case6 p v n h c q hc hd hdot he =>
+    have hstop : ∀ c' q', step? p = some (c', q') → Spec.isDigit c' = false := by
+      intro c' q' hc'; rw [hc] at hc'; cases hc'; simpa using hd
+    have hgo := digits_go_stop v n h0 hstop
+    simp only [Bool.or_eq_true, not_or] at he
+    rw [hslow, afterInt_congr _ h (by rw [hgo]) (by rw [hgo]), afterInt,
+      fracPart_plain hc (by simpa using hdot)]
+    simp only
+    rw [afterFrac, expPart_plain hc (by simp [he.1.1, he.1.2])]
+    simp [he.2, tooManyDigits_zero]
+  | case7 => rfl
+  | case8 p v n h hc he =>
+    have hstop : ∀ c' q', step? p = some (c', q') → Spec.isDigit c' = false := by
+      intro c' q' hc'; rw [hc] at hc'; cases hc'
+    have hgo := digits_go_stop v n h0 hstop
+    rw [hslow, afterInt_congr _ h (by rw [hgo]) (by rw [hgo]), afterInt, fracPart_none hc]
+    simp only
+    rw [afterFrac, expPart_none hc]
+    simp [he, tooManyDigits_zero]
+
+/--
+An integer part that starts with a non-zero digit is that digit and whatever `digits` reads
+after it. The fast reader starts only on such a digit, so this is where it and
+`unsignedNumber` first agree.
+
+`hc` says the text at `p` starts with `d` followed by `r`, `hdig` that `d` is a digit and `hnz`
+that it is not `0`. The conclusion says `intPart p` succeeds with the value and position
+`digits` reaches from `r` having read `d`, through `Except.map` as in `fracPart_digit`.
+-/
+private theorem intPart_digit {p r : s.Pos} {d : Char} (hc : step? p = some (d, r))
+    (hdig : Spec.isDigit d = true) (hnz : d ≠ '0') :
+    (intPart p).map (fun i => (i.value, i.pos)) =
+      .ok ((digits r (Spec.digitVal d) 1).value, (digits r (Spec.digitVal d) 1).pos) := by
+  rw [intPart]
+  split
+  · next q hc' => rw [hc] at hc'; cases hc'; exact absurd rfl hnz
+  · next c q hnot hc' =>
+    rw [hc] at hc'; cases hc'
+    simp [hdig, Except.map]
+  · next hn => rw [hc] at hn; cases hn
+
+/--
+Reading an unsigned number that starts with a non-zero digit is reading its digits and then the
+rest. It turns `unsignedNumber` into the form the loop proofs take as their premise.
+
+`hc`, `hdig` and `hnz` are as in `intPart_digit`. The conclusion is that `unsignedNumber cfg p
+neg` is `afterInt`, measured and reporting errors from `p`, applied to what `digits` reads from
+`r` having read `d`.
+-/
+private theorem unsignedNumber_eq (cfg : Config) {p r : s.Pos} {d : Char} (neg : Bool)
+    (hc : step? p = some (d, r)) (hdig : Spec.isDigit d = true) (hnz : d ≠ '0') :
+    unsignedNumber cfg p neg = afterInt cfg p p neg (digits r (Spec.digitVal d) 1).value
+      (digits r (Spec.digitVal d) 1).pos
+      (by have := (digits r (Spec.digitVal d) 1).notLonger; have := step?_lt hc; omega) := by
+  have hi := intPart_digit hc hdig hnz
+  rw [unsignedNumber]
+  split
+  · next e he => rw [he] at hi; cases hi
+  · next i hi' =>
+    rw [hi'] at hi
+    simp only [Except.map, Except.ok.injEq, Prod.mk.injEq] at hi
+    rw [← afterInt_congr (by have := i.consumed; omega) _ hi.1 hi.2]
+    rw [afterInt]
+    cases fracPart i.pos with
+    | error => rfl
+    | ok f => simp only; rw [afterFrac]; cases expPart f.pos <;> rfl
+
+/--
+A number read after a minus sign, re-measured from the sign, is the same reading measured from the
+sign throughout. `number` does the first and the fast reader the second.
+
+`q` is where the digits start and `start` is before it, by `hq`. The left side is `afterInt`
+measured from `q`, each success rebuilt against `start`, which is what `number` does after a
+minus; the right side is `afterInt` measured from `start` directly. Both report errors at
+`errAt`, so they agree on failures too.
+-/
+private theorem afterInt_lift (cfg : Config) {start q : s.Pos} (errAt : s.Pos) (neg : Bool)
+    (iv : Nat × Nat) (ip : s.Pos) (hq : q.remainingBytes < start.remainingBytes)
+    (hip : ip.remainingBytes < q.remainingBytes) :
+    (match afterInt cfg q errAt neg iv ip hip with
+      | .error e => .error e
+      | .ok r => .ok ⟨r.value, r.pos, by have := r.consumed; omega⟩) =
+      afterInt cfg start errAt neg iv ip (by omega) := by
+  rw [afterInt, afterInt]
+  cases fracPart ip with
+  | error => rfl
+  | ok f =>
+    simp only; rw [afterFrac, afterFrac]
+    cases expPart f.pos with
+    | error => rfl
+    | ok x =>
+      simp only
+      cases (tooManyDigits cfg (iv.snd + f.value.snd) || tooManyDigits cfg x.value.snd) <;> rfl
+
+/--
+The fast number reader gives what `number` gives, on every text, from every position, under
+every configuration, failures included.
+
+`numberFast cfg p = number cfg p` with nothing assumed. Where `numberFast` does not fall back, it
+has seen a non-zero digit, after a minus or not, and `intLoop_eq` applies with the premise
+`unsignedNumber_eq` gives, lifted past the sign by `afterInt_lift`.
+-/
+private theorem numberFast_eq (cfg : Config) (p : s.Pos) : numberFast cfg p = number cfg p := by
+  rw [← numberSlow_eq_number, numberFast]
+  split
+  · next q hc =>
+    split
+    · next d r hr =>
+      split
+      · next hd =>
+        simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at hd
+        have hrq := step?_lt hr
+        have hqp := step?_lt hc
+        refine intLoop_eq cfg p q true (s0 := r) (by omega) r _ 1 _ (Nat.le_refl _) ?_
+        have hslow : numberSlow cfg p =
+            (match unsignedNumber cfg q true with
+              | .error e => .error e
+              | .ok r => .ok ⟨r.value, r.pos, by have := r.consumed; omega⟩) := by
+          rw [numberSlow]; split
+          · next q' hc' => rw [hc] at hc'; cases hc'; rfl
+          · next r' hne hc' => rw [hc] at hc'; cases hc'; exact absurd rfl (hne q)
+          · next hn => rw [hc] at hn; cases hn
+        rw [hslow, unsignedNumber_eq cfg true hr hd.1 hd.2, afterInt_lift cfg q true _ _ hqp]
+        rfl
+      · rfl
+    · rfl
+  · next d r hne hc =>
+    split
+    · next hd =>
+      simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at hd
+      refine intLoop_eq cfg p p false (s0 := r) (step?_lt hc) r _ 1 _ (Nat.le_refl _) ?_
+      have hslow : numberSlow cfg p = unsignedNumber cfg p false := by
+        rw [numberSlow]; split
+        · next q' hc' => rw [hc] at hc'; cases hc'; exact (hne rfl).elim
+        · rfl
+        · next hn => rw [hc] at hn; cases hn
+      rw [hslow, unsignedNumber_eq cfg false hc hd.1 hd.2]
+      rfl
+    · rfl
+  · rfl
+
+/--
+Reading a number may run the single loop in compiled code. `@[csimp]` swaps the implementation
+only under a proved equality, so every theorem about `number` still describes what runs.
+
+`@number = @numberFast` equates the two as functions of the text, the configuration and the
+position, the form `@[csimp]` requires. It is `numberFast_eq` at every argument.
+-/
+@[csimp] theorem number_eq_numberFast : @number = @numberFast := by
+  funext s cfg p
+  exact (numberFast_eq cfg p).symm
 
 /-! ## The machine -/
 
