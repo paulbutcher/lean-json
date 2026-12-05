@@ -175,6 +175,53 @@ where
   termination_by p.remainingBytes
   decreasing_by exact step?_lt hc
 
+/-- `skipWs.go` answering a bare position, which needs no allocation where a `Consumed` does. -/
+def skipWsPos (start p : s.Pos) (h : p.remainingBytes ≤ start.remainingBytes) :
+    {q : s.Pos // q.remainingBytes ≤ start.remainingBytes} :=
+  match hc : step? p with
+  | some (c, q) =>
+    if Spec.isWs c then skipWsPos start q (by have := step?_lt hc; omega)
+    else ⟨p, h⟩
+  | none => ⟨p, h⟩
+termination_by p.remainingBytes
+decreasing_by exact step?_lt hc
+
+/-- Inlined, so that the record it builds is taken apart at the call site and never allocated. -/
+@[inline]
+def skipWsFast (start : s.Pos) : Consumed Unit start :=
+  let r := skipWsPos start start (Nat.le_refl _)
+  ⟨(), r.1, r.2⟩
+
+/--
+The allocation-free whitespace loop stops where the original does. This is what lets the compiler
+run it in place of `skipWs.go`, which every proof about whitespace is stated against.
+
+`skipWs.go start p h` and the record built from `skipWsPos start p h` are equal for every `start`,
+every `p` and every proof `h` that `p` lies within `start`'s text. The two recursions take the same
+branch on the same character, so induction on the original's cases closes each one.
+-/
+private theorem skipWs_go_eq (start p : s.Pos) (h : p.remainingBytes ≤ start.remainingBytes) :
+    skipWs.go start p h = ⟨(), (skipWsPos start p h).1, (skipWsPos start p h).2⟩ := by
+  fun_induction skipWs.go start p h with
+  | case1 p h c q hc hws ih =>
+    rw [skipWsPos]; split <;> rename_i heq <;> rw [hc] at heq <;> cases heq <;> simp [hws, ih]
+  | case2 p h c q hc hws =>
+    rw [skipWsPos]; split <;> rename_i heq <;> rw [hc] at heq <;> cases heq <;> simp [hws]
+  | case3 p h hc =>
+    rw [skipWsPos]; split <;> rename_i heq <;> rw [hc] at heq <;> cases heq <;> rfl
+
+/--
+Skipping whitespace may run the allocation-free loop in compiled code. `@[csimp]` swaps the
+implementation only under a proved equality, so every theorem about `skipWs` still describes what
+runs.
+
+`@skipWs = @skipWsFast` equates the two as functions of the text and the start position, which is
+exactly the form `@[csimp]` requires. It follows pointwise from `skipWs_go_eq` at the start.
+-/
+@[csimp] theorem skipWs_eq_skipWsFast : @skipWs = @skipWsFast := by
+  funext s start
+  exact skipWs_go_eq start start (Nat.le_refl _)
+
 /-- The characters of `l` in order, if the text at `p` begins with them. -/
 def expect? (p : s.Pos) : List Char → Option (Consumed Unit p)
   | [] => some ⟨(), p, Nat.le_refl _⟩
@@ -187,6 +234,64 @@ def expect? (p : s.Pos) : List Char → Option (Consumed Unit p)
         | none => none
       else none
     | none => none
+
+/--
+`expect?` as a loop, measuring from `start` rather than from where it is, so that it can be tail
+recursive and allocate only its answer rather than a result at every character.
+-/
+def expectGo (start p : s.Pos) (h : p.remainingBytes ≤ start.remainingBytes) :
+    List Char → Option {q : s.Pos // q.remainingBytes ≤ start.remainingBytes}
+  | [] => some ⟨p, h⟩
+  | c :: rest =>
+    match hc : step? p with
+    | some (c', q) =>
+      if c == c' then expectGo start q (by have := step?_lt hc; omega) rest else none
+    | none => none
+
+/-- Inlined, so that the record it builds is taken apart at the call site and never allocated. -/
+@[inline]
+def expectFast (p : s.Pos) (l : List Char) : Option (Consumed Unit p) :=
+  match expectGo p p (Nat.le_refl _) l with
+  | some r => some ⟨(), r.1, r.2⟩
+  | none => none
+
+/--
+The loop finds what `expect?` finds, and ends where it ends. This is what lets the compiler run it
+in place of `expect?`, which the proofs about literals are stated against.
+
+For every `start`, every `p` within `start`'s text by `h`, and every list of characters `l`,
+`expectGo start p h l` is `expect? p l` with each result's position kept and its bound restated
+against `start`. Induction on `l`, generalising the position, takes both through the same
+characters in step.
+-/
+private theorem expectGo_eq (start : s.Pos) :
+    ∀ (l : List Char) (p : s.Pos) (h : p.remainingBytes ≤ start.remainingBytes),
+      expectGo start p h l =
+        (expect? p l).map fun r => ⟨r.pos, Nat.le_trans r.notLonger h⟩ := by
+  intro l
+  induction l with
+  | nil => intro p h; simp [expectGo, expect?]
+  | cons c rest ih =>
+    intro p h
+    rw [expectGo, expect?]
+    split
+    · split
+      · rw [ih]; cases expect? _ rest <;> rfl
+      · rfl
+    · rfl
+
+/--
+Matching a literal may run the loop in compiled code. `@[csimp]` swaps the implementation only
+under a proved equality, so every theorem about `expect?` still describes what runs.
+
+`@expect? = @expectFast` equates the two as functions of the text, the position and the list of
+characters, the form `@[csimp]` requires. It is `expectGo_eq` from the position itself, the
+result rebuilt as a `Consumed`, whose value is the only `Unit` there is.
+-/
+@[csimp] theorem expect?_eq_expectFast : @expect? = @expectFast := by
+  funext s p l
+  rw [expectFast, expectGo_eq]
+  cases expect? p l <;> rfl
 
 /-- One hexadecimal digit, as a number. -/
 def hexDigit? (p : s.Pos) : Option (Scanned Nat p) :=
@@ -695,8 +800,11 @@ one for the other in compiled code. It follows from `digitsFast_eq` by `funext`.
   funext s start value count
   exact (digitsFast_eq start value count).symm
 
+-- The number scanners down to `number` are inlined into `value`, so that the results they hand
+-- each other are never allocated.
 
 /-- `int = zero / ( digit1-9 *DIGIT )`. A leading zero stands alone, so `01` is two tokens. -/
+@[inline]
 def intPart (p : s.Pos) : Except Error (Scanned (Nat × Nat) p) :=
   match hc : step? p with
   | some ('0', q) => .ok ⟨(0, 1), q, step?_lt hc⟩
@@ -709,6 +817,7 @@ def intPart (p : s.Pos) : Except Error (Scanned (Nat × Nat) p) :=
   | none => .error ⟨byteOffset p, .expectedDigit⟩
 
 /-- `frac = decimal-point 1*DIGIT`, optional. -/
+@[inline]
 def fracPart (p : s.Pos) : Except Error (Consumed (Nat × Nat) p) :=
   match hc : step? p with
   | some ('.', q) =>
@@ -724,6 +833,7 @@ def fracPart (p : s.Pos) : Except Error (Consumed (Nat × Nat) p) :=
   | _ => .ok ⟨(0, 0), p, Nat.le_refl _⟩
 
 /-- An optional `+` or `-`, reporting whether it was a minus. -/
+@[inline]
 def expSign (p : s.Pos) : Consumed Bool p :=
   match hs : step? p with
   | some ('+', q) => ⟨false, q, Nat.le_of_lt (step?_lt hs)⟩
@@ -731,6 +841,7 @@ def expSign (p : s.Pos) : Consumed Bool p :=
   | _ => ⟨false, p, Nat.le_refl _⟩
 
 /-- `exp = e [ minus / plus ] 1*DIGIT`, optional. -/
+@[inline]
 def expPart (p : s.Pos) : Except Error (Consumed (Int × Nat) p) :=
   match he : step? p with
   | some (e, q) =>
@@ -761,6 +872,7 @@ def tooManyDigits (cfg : Config) (n : Nat) : Bool :=
 The exponent is recorded, never applied, so `1e1000000000` costs no more than a short number.
 What is bounded is the count of digits, because a mantissa is built from them one at a time.
 -/
+@[inline]
 def unsignedNumber (cfg : Config) (p : s.Pos) (neg : Bool) : Except Error (Scanned Number p) :=
   match intPart p with
   | .error e => .error e
@@ -782,6 +894,7 @@ def unsignedNumber (cfg : Config) (p : s.Pos) (neg : Bool) : Except Error (Scann
             have := x.notLonger
             omega⟩
 
+@[inline]
 def number (cfg : Config) (p : s.Pos) : Except Error (Scanned Number p) :=
   match hc : step? p with
   | some ('-', q) =>
