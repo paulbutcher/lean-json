@@ -165,18 +165,31 @@ None of this is exotic input. A repeated name is what broke CouchDB in 2017 ([CV
 
 ## Speed
 
-`bench/` times reading and writing beside `Lean.Data.Json` on the same text. Numbers from one machine, best of three, so useful for tracking rather than for comparing machines:
+`bench/` times reading and writing beside `Lean.Data.Json` on the same text, and gives the size of the text each writes. Each cell is the best of three rounds. Numbers from one machine, so useful for tracking rather than for comparing machines:
 
-| Document | Size | parse | compress | pretty | core parse |
+| Document | Input size | Library | parse | compress, output size | pretty, output size |
 |---|---|---|---|---|---|
-| numbers | 311K | 10.3ms | 11.8ms | 13.6ms | 8.6ms |
-| wide object | 915K | 18.8ms | 7.1ms | 9.4ms | 17.2ms |
-| strings | 1063K | 13.6ms | 5.4ms | 6.4ms | 6.9ms |
-| records | 1442K | 34.8ms | 23.4ms | 36.4ms | 18.4ms |
-| nesting, 20,000 deep | 39K | 0.6ms | 1.8ms | - | 0.9ms |
-| long number | 195K | 61.7ms | 42.7ms | 42.5ms | 1398.0ms |
+| numbers | 311K | `lean-json` | 5.1ms | 6.4ms, 448K | 7.5ms, 565K |
+| | | `Lean.Data.Json` | 3.9ms | 22.7ms, 448K | 28.3ms, 526K |
+| wide object | 915K | `lean-json` | 6.8ms | 3.2ms, 915K | 4.1ms, 1072K |
+| | | `Lean.Data.Json` | 12.0ms | 3.5ms, 915K | 23.6ms, 1032K |
+| strings | 1063K | `lean-json` | 2.7ms | 3.1ms, 1063K | 3.6ms, 1121K |
+| | | `Lean.Data.Json` | 2.8ms | 4.1ms, 1141K | 7.6ms, 1180K |
+| records | 1442K | `lean-json` | 15.7ms | 13.7ms, 1442K | 22.1ms, 2516K |
+| | | `Lean.Data.Json` | 10.3ms | 13.5ms, 1442K | 83.6ms, 1828K |
+| nesting, 20,000 deep | 39K | `lean-json` | 0.4ms | 1.3ms, 39K | - |
+| | | `Lean.Data.Json` | 0.6ms | 1.1ms, 39K | - |
+| long number | 195K | `lean-json` | 36.2ms | 22.1ms, 195K | 22.1ms, 195K |
+| | | `Lean.Data.Json` | 890.2ms | 7282.5ms, 195K | 7277.2ms, 195K |
 
-Reading runs at 30 to 77 MB/s on all but the last of those. Encoding and decoding are timed too: 20,000 records go to JSON in 4.4ms and come back in 3.2ms. Peak resident memory is about two bytes per byte of text for a document that is nearly all text, and about six for one that is nearly all value.
+Reading runs at 59 to 385 MB/s on all but the last of those, against 68 to 372 MB/s for `Lean.Data.Json`. Encoding and decoding are timed too: 20,000 records go to JSON in 5.4ms and come back in 2.6ms.
+
+Resident memory taken while reading, in bytes per byte of text:
+
+| Document | `lean-json` | `Lean.Data.Json` |
+|---|---|---|
+| a 6M string | 3.5 | 3.5 |
+| 7M of records | 7.5 | 8.6 |
 
 ## Building
 
