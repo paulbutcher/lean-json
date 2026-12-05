@@ -106,19 +106,20 @@ private def longNumber (n : Nat) : String := "".pushn '7' n
 /-! ## Codecs
 
 Encoding and decoding are timed apart from the text, because a derived instance can do work that
-neither parsing nor printing does and nothing else here would show it.
+neither parsing nor printing does and nothing else here would show it. `Lean.Data.Json` derives
+its own instances for the same types, so the two are timed alike.
 -/
 
 structure Row where
   id : Nat
   name : String
   ok : Bool
-deriving Json.ToJson, Json.FromJson
+deriving Json.ToJson, Json.FromJson, Lean.ToJson, Lean.FromJson
 
 inductive Tree where
   | leaf (value : Nat)
   | node (children : Array Tree)
-deriving Json.ToJson, Json.FromJson
+deriving Json.ToJson, Json.FromJson, Lean.ToJson, Lean.FromJson
 
 private def rows (n : Nat) : Array Row :=
   (Array.range n).map fun i => { id := i, name := s!"row {i}", ok := i % 2 == 0 }
@@ -132,21 +133,34 @@ private def timed : Option (Nat × β) → String
   | some (t, _) => ms t
   | none => "-"
 
+/-- One library's line for one value, encoded with `toJson` and decoded with `fromJson?`. -/
+private def codecLine (fresh : Nat → Option α) (toJson : α → γ)
+    (fromJson? : γ → Except ε α) (size : γ → Nat) : IO String := do
+  let out ← best fresh toJson size
+  let back ← best (fun i => (fresh i).map toJson) fromJson?
+    (fun r => if r.toOption.isSome then 1 else 0)
+  return s!"toJson {pad (timed out) 10}fromJson? {timed back}"
+
+private def present : Json → Nat
+  | .null => 0
+  | _ => 1
+
+private def corePresent : Lean.Json → Nat
+  | .null => 0
+  | _ => 1
+
 private def codecs : IO Unit := do
   -- The record sets differ in size by one element, so that no two rounds can share the work.
   let freshRows (i : Nat) := let r := rows (20000 + i); if r.isEmpty then none else some r
-  let rowsOut ← best freshRows Json.toJson (fun j => Json.depth j)
-  let rowsIn ← best (fun i => (freshRows i).map Json.toJson)
-    (fun j => Json.fromJson? (α := Array Row) j) (fun r => if r.toOption.isSome then 1 else 0)
   let freshTree (i : Nat) := match tree i 12 with | .leaf _ => none | t => some t
-  let treeOut ← best freshTree Json.toJson (fun j => Json.depth j)
-  let treeIn ← best (fun i => (freshTree i).map Json.toJson)
-    (fun j => Json.fromJson? (α := Tree) j) (fun r => if r.toOption.isSome then 1 else 0)
-  let asText := match rowsOut with | some (_, j) => kilobytes (Json.compress j) | none => "-"
-  IO.println s!"{pad "20,000 records" 20}toJson {pad (timed rowsOut) 10}\
-fromJson? {pad (timed rowsIn) 10}as text {asText}"
-  IO.println s!"{pad "a tree of 8,191" 20}toJson {pad (timed treeOut) 10}\
-fromJson? {timed treeIn}"
+  let ours ← codecLine freshRows Json.toJson (Json.fromJson? (α := Array Row)) present
+  let core ← codecLine freshRows Lean.toJson (Lean.fromJson? (α := Array Row)) corePresent
+  IO.println s!"{pad "20,000 records" 22}lean-json  {ours}"
+  IO.println s!"{pad "" 22}core       {core}"
+  let ours ← codecLine freshTree Json.toJson (Json.fromJson? (α := Tree)) present
+  let core ← codecLine freshTree Lean.toJson (Lean.fromJson? (α := Tree)) corePresent
+  IO.println s!"{pad "a tree of 8,191" 22}lean-json  {ours}"
+  IO.println s!"{pad "" 22}core       {core}"
 
 /-! ## The run -/
 
@@ -161,27 +175,36 @@ private structure Case where
   layout : Bool := true
 
 /-- One case's line for one library. -/
-private def libraryLine (c : Case) (parse : String → Except ε γ) (compress : γ → String)
-    (pretty : γ → String) : IO String := do
+private def libraryLine (c : Case) (parse : String → Except ε γ)
+    (parseBytes : ByteArray → Except ε γ) (compress : γ → String) (pretty : γ → String) :
+    IO String := do
   -- Trailing whitespace is text the grammar allows and the scanner skips, so these are the same
   -- document once per round, and an object of its own each time.
   let freshText (i : Nat) := let t := c.text.pushn ' ' i; if t.isEmpty then none else some t
   match ← best freshText parse (fun r => if r.toOption.isSome then 1 else 0) with
   | some (parseTime, .ok _) =>
     let freshValue (i : Nat) := (freshText i).bind fun t => (parse t).toOption
+    let freshBytes (i : Nat) := (freshText i).map String.toUTF8
+    let fromBytes ← best freshBytes parseBytes (fun r => if r.toOption.isSome then 1 else 0)
     let sizedTime (last : Bool) : Option (Nat × String) → String
       | some (t, s) => pad (ms t) 10 ++ (if last then kilobytes s else pad (kilobytes s) 8)
       | none => if last then "-" else pad "-" 18
     let compressed ← best freshValue compress String.utf8ByteSize
     let laidOut ← if c.layout then best freshValue pretty String.utf8ByteSize else pure none
     return s!"parse {pad (ms parseTime) 10}\
-{pad (perSecond c.text.utf8ByteSize parseTime ++ " MB/s") 13}\
+{pad (perSecond c.text.utf8ByteSize parseTime ++ " MB/s") 13}bytes {pad (timed fromBytes) 10}\
 compress {sizedTime false compressed}pretty {if c.layout then sizedTime true laidOut else "-"}"
   | _ => return "refused"
 
 private def report (c : Case) : IO Unit := do
-  let ours ← libraryLine c (Json.parse · c.cfg) Json.compress (Json.pretty ·)
-  let core ← libraryLine c Lean.Json.parse Lean.Json.compress (Lean.Json.pretty ·)
+  let ours ← libraryLine c (Json.parse · c.cfg) (Json.parseBytes · c.cfg) Json.compress
+    (Json.pretty ·)
+  -- `Lean.Data.Json` reads only strings, so bytes go through the same UTF-8 check first.
+  let coreBytes (b : ByteArray) : Except String Lean.Json :=
+    match String.fromUTF8? b with
+    | some t => Lean.Json.parse t
+    | none => .error "invalid UTF-8"
+  let core ← libraryLine c Lean.Json.parse coreBytes Lean.Json.compress (Lean.Json.pretty ·)
   IO.println s!"{pad c.name 14}{pad (kilobytes c.text) 8}lean-json  {ours}"
   IO.println s!"{pad "" 22}core       {core}"
 
