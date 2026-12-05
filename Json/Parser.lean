@@ -907,8 +907,9 @@ def number (cfg : Config) (p : s.Pos) : Except Error (Scanned Number p) :=
 /-! ### A reader for the common case
 
 A number with no exponent is read in one loop that builds nothing but its result, falling back
-on `numberSlow` for anything else. The scanners above stay the definition; even inlined, the
-records they hand each other are allocated in compiled code.
+on `numberSlow` for anything else, a run of more than `shortDigits` digits included, since a
+value built a digit at a time is quadratic in its length. The scanners above stay the definition;
+even inlined, the records they hand each other are allocated in compiled code.
 -/
 
 /--
@@ -930,7 +931,10 @@ def fracLoop (cfg : Config) (start p : s.Pos) (neg : Bool) (v n f : Nat)
   match hc : step? p with
   | some (c, q) =>
     if Spec.isDigit c then
-      fracLoop cfg start q neg (v * 10 + Spec.digitVal c) n (f + 1) (by have := step?_lt hc; omega)
+      if n + f < shortDigits then
+        fracLoop cfg start q neg (v * 10 + Spec.digitVal c) n (f + 1)
+          (by have := step?_lt hc; omega)
+      else numberSlow cfg start
     else if c == 'e' || c == 'E' || tooManyDigits cfg (n + f) then numberSlow cfg start
     else .ok ⟨Number.normalize (if neg then -(v : Int) else v) (-(f : Int)), p, h⟩
   | none =>
@@ -945,7 +949,9 @@ def intLoop (cfg : Config) (start p : s.Pos) (neg : Bool) (v n : Nat)
   match hc : step? p with
   | some (c, q) =>
     if Spec.isDigit c then
-      intLoop cfg start q neg (v * 10 + Spec.digitVal c) (n + 1) (by have := step?_lt hc; omega)
+      if n < shortDigits then
+        intLoop cfg start q neg (v * 10 + Spec.digitVal c) (n + 1) (by have := step?_lt hc; omega)
+      else numberSlow cfg start
     else if c == '.' then
       match hd : step? q with
       | some (d, r) =>
@@ -1143,7 +1149,7 @@ private theorem fracLoop_eq (cfg : Config) (start errAt : s.Pos) (neg : Bool) (i
       fracLoop cfg start p neg v iv.2 f h = numberSlow cfg start := by
   intro p v f fv h h1 hv hslow
   fun_induction fracLoop cfg start p neg v iv.2 f h generalizing fv with
-  | case1 p v f h c q hc hd ih =>
+  | case1 p v f h c q hc hd hb ih =>
     have h1' : q.remainingBytes ≤ s1.remainingBytes := by have := step?_lt hc; omega
     refine ih (fv * 10 + Spec.digitVal c) h1' ?_ ?_
     · subst hv; simp only [Nat.pow_succ, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
@@ -1151,7 +1157,8 @@ private theorem fracLoop_eq (cfg : Config) (start errAt : s.Pos) (neg : Bool) (i
       have hstep := digits_go_step hc hd fv f h1 h1'
       exact afterFrac_congr _ _ (by rw [hstep]) (by rw [hstep])
   | case2 => rfl
-  | case3 p v f h c q hc hd he =>
+  | case3 => rfl
+  | case4 p v f h c q hc hd he =>
     have hstop : ∀ c' q', step? p = some (c', q') → Spec.isDigit c' = false := by
       intro c' q' hc'; rw [hc] at hc'; cases hc'; simpa using hd
     have hgo := digits_go_stop fv f h1 hstop
@@ -1159,8 +1166,8 @@ private theorem fracLoop_eq (cfg : Config) (start errAt : s.Pos) (neg : Bool) (i
       expPart_plain hc (by simp only [Bool.or_eq_true, not_or] at he; simp [he.1])]
     simp only [Bool.or_eq_true, not_or] at he
     simp [he.2, tooManyDigits_zero, hv]
-  | case4 => rfl
-  | case5 p v f h hc he =>
+  | case5 => rfl
+  | case6 p v f h hc he =>
     have hstop : ∀ c' q', step? p = some (c', q') → Spec.isDigit c' = false := by
       intro c' q' hc'; rw [hc] at hc'; cases hc'
     have hgo := digits_go_stop fv f h1 hstop
@@ -1186,13 +1193,14 @@ private theorem intLoop_eq (cfg : Config) (start errAt : s.Pos) (neg : Bool)
       intLoop cfg start p neg v n h = numberSlow cfg start := by
   intro p v n h h0 hslow
   fun_induction intLoop cfg start p neg v n h with
-  | case1 p v n h c q hc hd ih =>
+  | case1 p v n h c q hc hd hb ih =>
     have h0' : q.remainingBytes ≤ s0.remainingBytes := by have := step?_lt hc; omega
     refine ih h0' ?_
     rw [hslow]
     have hstep := digits_go_step hc hd v n h0 h0'
     exact afterInt_congr _ _ (by rw [hstep]) (by rw [hstep])
-  | case2 p v n h c q hc hd hdot d r hr hdd =>
+  | case2 => rfl
+  | case3 p v n h c q hc hd hdot d r hr hdd =>
     have hstop : ∀ c' q', step? p = some (c', q') → Spec.isDigit c' = false := by
       intro c' q' hc'; rw [hc] at hc'; cases hc'; simpa using hd
     have hgo := digits_go_stop v n h0 hstop
@@ -1210,10 +1218,10 @@ private theorem intLoop_eq (cfg : Config) (start errAt : s.Pos) (neg : Bool)
       rw [hf] at hfr
       simp only [Except.map, Except.ok.injEq, Prod.mk.injEq] at hfr
       exact afterFrac_congr _ _ hfr.1 hfr.2
-  | case3 => rfl
   | case4 => rfl
   | case5 => rfl
-  | case6 p v n h c q hc hd hdot he =>
+  | case6 => rfl
+  | case7 p v n h c q hc hd hdot he =>
     have hstop : ∀ c' q', step? p = some (c', q') → Spec.isDigit c' = false := by
       intro c' q' hc'; rw [hc] at hc'; cases hc'; simpa using hd
     have hgo := digits_go_stop v n h0 hstop
@@ -1223,8 +1231,8 @@ private theorem intLoop_eq (cfg : Config) (start errAt : s.Pos) (neg : Bool)
     simp only
     rw [afterFrac, expPart_plain hc (by simp [he.1.1, he.1.2])]
     simp [he.2, tooManyDigits_zero]
-  | case7 => rfl
-  | case8 p v n h hc he =>
+  | case8 => rfl
+  | case9 p v n h hc he =>
     have hstop : ∀ c' q', step? p = some (c', q') → Spec.isDigit c' = false := by
       intro c' q' hc'; rw [hc] at hc'; cases hc'
     have hgo := digits_go_stop v n h0 hstop
