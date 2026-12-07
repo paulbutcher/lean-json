@@ -6,6 +6,7 @@
 * Writing numbers is several times faster.
 * Reading strings is several times faster.
 * Reading arrays and objects is faster.
+* Decoding numbers and recursive types is faster.
 
 ## [0.5.0] - 2026-12-04
 

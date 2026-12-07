@@ -26,7 +26,8 @@ Nothing here panics: an accessor returns `Except DecodeError`, or a default wher
 Each of `beq`, `hash`, `uniqueKeys`, `canonicalNumbers` and `depth` is written as a recursion,
 which is the form its proofs are stated against, and paired with a `csimp` lemma that hands the
 compiled program the equal traversal from `Json.Fold`, whose pending work is a list rather than
-a C stack. A value that nests a million deep therefore costs heap and not a crash.
+a C stack, `depth` only past the parser's default nesting limit. A value that nests a million
+deep therefore costs heap and not a crash.
 -/
 
 namespace Json
@@ -760,18 +761,157 @@ end
 def depthFold (j : Json) : Nat := depthAlg.fold j
 
 /--
-The compiler runs the stackless depth measure. Depth is what a caller computes in order to satisfy
-the parser's nesting limit, so it is run on exactly the deep values that would overflow a
-recursion, and measuring one must not be more dangerous than parsing it.
+The stackless depth measure is the depth. Depth is what a caller computes in order to satisfy the
+parser's nesting limit, so it is run on exactly the deep values that would overflow a recursion,
+and measuring one must not be more dangerous than parsing it.
 
-`@depth = @depthFold` equates the functions over every value, which is what `@[csimp]` requires
-before it will substitute one for the other in compiled code. `depthFold` is `depthAlg.fold`,
+`@depth = @depthFold` equates the functions over every value. `depthFold` is `depthAlg.fold`,
 which `Alg.fold_eq_run` reduces to `depthAlg.run`, and `depth_eq_run` identifies that with
 `depth`.
 -/
-@[csimp] theorem depth_eq_depthFold : @depth = @depthFold := by
+theorem depth_eq_depthFold : @depth = @depthFold := by
   funext j
   rw [depthFold, Alg.fold_eq_run, depth_eq_run]
+
+/--
+The depth by plain recursion, or `none` for a value deeper than `fuel`, so that the stack it takes
+is bounded by `fuel`. It is several times faster than the fold, which pays for keeping its pending
+work on the heap.
+-/
+def depthUpTo : Nat → Json → Option Nat
+  | fuel + 1, arr elems =>
+    (elems.foldl (fun acc x => acc.bind fun m => (depthUpTo fuel x).map (max m)) (some 0)).map
+      (· + 1)
+  | fuel + 1, obj fields =>
+    (fields.foldl (fun acc p => acc.bind fun m => (depthUpTo fuel p.2).map (max m)) (some 0)).map
+      (· + 1)
+  | 0, arr _ => none
+  | 0, obj _ => none
+  | _, _ => some 0
+
+/-- `depthUpTo` within the parser's default nesting limit, and the fold past it. -/
+def depthFast (j : Json) : Nat :=
+  match depthUpTo 1024 j with
+  | some d => d
+  | none => depthFold j
+
+/--
+A fold that has given up stays given up. `depthUpTo` gathers its members' depths through `bind`,
+so a member too deep for the fuel left must make the whole answer `none`, never a smaller number.
+
+`f` answers each member, and the step folded is the one `depthUpTo` uses: from an accumulator of
+`none` it is `none` whatever `f` answers. The equation says that folding it over any list `l` from
+`none` ends at `none`.
+-/
+private theorem depthUpTo_foldl_none {γ : Type} (f : γ → Option Nat) : ∀ l : List γ,
+    l.foldl (fun acc x => acc.bind fun m => (f x).map (max m)) none = none
+  | [] => rfl
+  | _ :: rest => depthUpTo_foldl_none f rest
+
+/--
+When the fold `depthUpTo` runs over a container's members finishes with a number, that number is
+the greatest of their depths and the seed. It is the step from each member's depth being right to
+the container's being right.
+
+`f` answers each member, `g` picks the value whose depth it should be, and `hf` says that whenever
+`f` answers a number for a member of `l`, that number is the depth of its value. The conclusion
+says that if the fold from `some m` ends at `some d`, then `d` is the greater of `m` and the
+right fold of `max` over the members' depths from `0`, which is how `depthList` and `depthFields`
+are written once unfolded.
+-/
+private theorem depthUpTo_foldl_some {γ : Type} {l : List γ} (f : γ → Option Nat) (g : γ → Json)
+    (hf : ∀ x ∈ l, ∀ d, f x = some d → depth (g x) = d) : ∀ (m d : Nat),
+    l.foldl (fun acc x => acc.bind fun m => (f x).map (max m)) (some m) = some d →
+      d = max m (l.foldr (fun x acc => max (depth (g x)) acc) 0) := by
+  induction l with
+  | nil => intro m d h; simp at h; simp [h]
+  | cons x rest ih =>
+    intro m d h
+    simp only [List.foldl_cons, Option.bind_some] at h
+    cases hx : f x with
+    | none => rw [hx] at h; simp [depthUpTo_foldl_none] at h
+    | some e =>
+      rw [hx] at h
+      have := ih (fun y hy => hf y (by simp [hy])) _ d h
+      rw [List.foldr_cons, hf x (by simp) e hx, this, Nat.max_assoc]
+
+/--
+The depth of a list of values is the right fold of `max` over their depths. It restates
+`depthList` in the shape `depthUpTo_foldl_some` concludes with.
+
+`depthList l` takes `max` down `l` from `0`; the right-hand side folds `max (depth x)` over `l`
+from `0`. Both seed with `0`, so an empty list agrees.
+-/
+private theorem depthList_eq_foldr :
+    ∀ l : List Json, depthList l = l.foldr (fun x acc => max (depth x) acc) 0
+  | [] => rfl
+  | _ :: rest => by rw [depthList, depthList_eq_foldr rest]; rfl
+
+/--
+The depth of a list of fields is the right fold of `max` over the depths of their values. It
+restates `depthFields` in the shape `depthUpTo_foldl_some` concludes with.
+
+`depthFields l` takes `max` over the values of `l` from `0`, ignoring the names; the right-hand
+side folds `max (depth x.2)` over `l` from `0`, so it ignores them too.
+-/
+private theorem depthFields_eq_foldr :
+    ∀ l : List (String × Json), depthFields l = l.foldr (fun x acc => max (depth x.2) acc) 0
+  | [] => rfl
+  | _ :: rest => by rw [depthFields, depthFields_eq_foldr rest]; rfl
+
+/--
+Whatever number the bounded recursion answers is the depth. Its answer is used in place of the
+depth whenever it has one, so an answer that was merely a bound, or the depth of only the part it
+reached, would mislead every decoder seeded from it.
+
+`depthUpTo fuel j = some d` says the recursion finished within `fuel` levels with `d`, and
+`depth j = d` says that is the depth. Nothing is claimed when it answers `none`, which is what
+`depthFast` falls back on the fold for. The induction is on `fuel`, each container case going
+through the fold lemmas above.
+-/
+theorem depth_of_depthUpTo : ∀ fuel j d, depthUpTo fuel j = some d → depth j = d := by
+  intro fuel
+  induction fuel with
+  | zero => intro j d h; cases j <;> simp [depthUpTo] at h <;> simp [depth, h]
+  | succ fuel ih =>
+    intro j d h
+    cases j with
+    | arr elems =>
+      simp only [depthUpTo, ← Array.foldl_toList] at h
+      cases hf : elems.toList.foldl
+          (fun acc x => acc.bind fun m => (depthUpTo fuel x).map (max m)) (some 0) with
+      | none => rw [hf] at h; simp at h
+      | some e =>
+        rw [hf] at h; simp at h
+        have := depthUpTo_foldl_some (depthUpTo fuel) id (fun x _ => ih x) 0 e hf
+        rw [depth, depthList_eq_foldr, ← h, this]; simp
+    | obj fields =>
+      simp only [depthUpTo, ← Array.foldl_toList] at h
+      cases hf : fields.toList.foldl
+          (fun acc p => acc.bind fun m => (depthUpTo fuel p.2).map (max m)) (some 0) with
+      | none => rw [hf] at h; simp at h
+      | some e =>
+        rw [hf] at h; simp at h
+        have := depthUpTo_foldl_some (fun p => depthUpTo fuel p.2) Prod.snd (fun x _ => ih x.2) 0
+          e hf
+        rw [depth, depthFields_eq_foldr, ← h, this]; simp
+    | _ => simp [depthUpTo] at h; simp [depth, h]
+
+/--
+The compiler runs the bounded recursion, and the stackless fold for anything it gives up on. A
+derived decoder for a recursive type measures the depth of every value it decodes, so the measure
+is paid on every call, while a value deep enough to need the fold is rare.
+
+`@depth = @depthFast` equates the functions over every value, which is what `@[csimp]` requires.
+Where `depthUpTo` answers, `depth_of_depthUpTo` says it answered the depth; where it does not,
+`depthFast` is `depthFold`, which `depth_eq_depthFold` identifies with `depth`.
+-/
+@[csimp] theorem depth_eq_depthFast : @depth = @depthFast := by
+  funext j
+  unfold depthFast
+  split
+  · next d h => exact depth_of_depthUpTo _ _ _ h
+  · rw [depth_eq_depthFold]
 
 /--
 A value in a list is no deeper than the list. `depthList` is written as a fold of `max`, and this

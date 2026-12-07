@@ -991,6 +991,73 @@ def toInt? (n : Number) (maxPadding : Nat := 1000) : Option Int :=
     else
       none
 
+/-- Ten to the power `k`, by multiplying. -/
+def pow10Small : Nat → Nat
+  | 0 => 1
+  | k + 1 => pow10Small k * 10
+
+/--
+Ten to the power `k`, multiplied out when `k` is small and by the runtime's power otherwise. The
+runtime's power costs more for a small exponent than the rest of reading an integer, but
+multiplying is quadratic in a large one, and a mantissa's length allows a large one.
+-/
+def pow10 (k : Nat) : Nat := if k < 20 then pow10Small k else 10 ^ k
+
+/--
+Multiplying out a power of ten gives the power. It is half of what makes `pow10` the power it
+stands in for.
+
+For every `k`, `pow10Small k = 10 ^ k`. Both unfold one factor of ten at a time, so induction on
+`k` matches them step for step.
+-/
+theorem pow10Small_eq (k : Nat) : pow10Small k = 10 ^ k := by
+  induction k with
+  | zero => rfl
+  | succ k ih => rw [pow10Small, ih, Nat.pow_succ]
+
+/--
+`pow10` is the power of ten, whichever way it computes it, which is what lets `toIntFast` use it.
+
+For every `k`, `pow10 k = 10 ^ k`: below twenty it is `pow10Small_eq`, and otherwise the two are
+the same term.
+-/
+theorem pow10_eq (k : Nat) : pow10 k = 10 ^ k := by
+  unfold pow10
+  split
+  · exact pow10Small_eq k
+  · rfl
+
+/-- `toInt?` with its powers of ten computed by `pow10`. -/
+def toIntFast (n : Number) (maxPadding : Nat := 1000) : Option Int :=
+  if n.mantissa = 0 then
+    some 0
+  else if 0 ≤ n.exponent then
+    if n.exponent ≤ (maxPadding : Int) then
+      some (n.mantissa * (pow10 n.exponent.toNat : Int))
+    else
+      none
+  else
+    let k := (-n.exponent).toNat
+    if k ≤ digitCount n.mantissa then
+      let p : Int := (pow10 k : Int)
+      if n.mantissa % p = 0 then some (n.mantissa / p) else none
+    else
+      none
+
+/--
+Converting a number to an integer may run the version that computes powers with `pow10`.
+`@[csimp]` swaps the implementation only under a proved equality, so every theorem about `toInt?`
+still describes what runs.
+
+`@toInt? = @toIntFast` equates the two as functions of the number and the padding bound, the form
+`@[csimp]` requires. The bodies differ only in how each power of ten is computed: `pow10_eq` makes
+it a natural power, and a natural power cast to an integer is the integer power of the cast base.
+-/
+@[csimp] theorem toInt?_eq_toIntFast : @toInt? = @toIntFast := by
+  funext n maxPadding
+  simp only [toInt?, toIntFast, pow10_eq, Int.natCast_pow]
+  rfl
+
 /-- As `toInt?`, refusing a negative value as well as an over-padded one. -/
 def toNat? (n : Number) (maxPadding : Nat := 1000) : Option Nat :=
   match n.toInt? maxPadding with
