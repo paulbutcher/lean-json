@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.1] - 2026-12-07
 
 * Reading short numbers is several times faster.
 * Writing numbers is several times faster.

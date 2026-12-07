@@ -6,7 +6,7 @@ import Lake
 open Lake DSL
 
 package bench where
-  version := v!"0.5.0"
+  version := v!"0.5.1"
   leanOptions := #[⟨`warningAsError, true⟩]
 
 require json from ".."
